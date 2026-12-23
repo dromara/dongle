@@ -286,15 +286,20 @@ func (e *StreamEncoder) Close() error {
 }
 
 // StreamDecoder represents a streaming base45 decoder that implements io.Reader.
-// It provides efficient decoding for large data streams by processing data
-// in chunks and maintaining an internal buffer for partial reads.
+// It decodes incrementally: complete 3-character groups are decoded as soon as
+// they arrive, while an incomplete group (0-2 characters) is kept across Read
+// calls until more input or EOF is available.
 type StreamDecoder struct {
 	reader    io.Reader  // Underlying reader for encoded input
 	buffer    []byte     // Buffer for decoded data not yet read
 	pos       int        // Current position in the decoded buffer
+	pending   []byte     // Incomplete group (0-2 characters) carried across reads
+	offset    int        // Number of encoded characters already decoded
 	alphabet  string     // The alphabet used for decoding
 	readBuf   [1024]byte // Reusable buffer for reading encoded data
 	decodeMap [256]byte  // Reusable decode map to avoid creating decoders
+	readErr   error      // Non-EOF reader error deferred until decoded data is returned
+	eof       bool       // Whether the underlying reader has reached EOF
 	Error     error      // Error field for storing decoding errors
 }
 
@@ -313,106 +318,128 @@ func NewStreamDecoder(r io.Reader) io.Reader {
 }
 
 // Read implements the io.Reader interface for streaming base45 decoding.
-// Reads and decodes base45 data from the underlying reader in chunks.
-// Maintains an internal buffer to handle partial reads efficiently.
+// Complete 3-character groups are decoded and returned as soon as they have
+// been read, so the decoder does not wait for EOF. A trailing incomplete group
+// is kept until more data arrives; at EOF a final 2-character group is decoded
+// and a 1-character remainder is reported as an invalid length.
+// If the underlying reader returns data together with an error, the data is
+// decoded first and the error is returned by a later call; a non-EOF reader
+// error does not discard any input, so the caller may retry.
 func (d *StreamDecoder) Read(p []byte) (n int, err error) {
 	if d.Error != nil {
 		return 0, d.Error
 	}
 
-	// Return buffered data if available
-	if d.pos < len(d.buffer) {
-		n = copy(p, d.buffer[d.pos:])
-		d.pos += n
-		return n, nil
-	}
-
-	// Read encoded data in chunks
-	rn, err := d.reader.Read(d.readBuf[:])
-	if err != nil && err != io.EOF {
-		return 0, err
-	}
-
-	if rn == 0 {
-		return 0, io.EOF
-	}
-
-	// Decode the data directly using our decode map
-	decoded, err := d.decode(d.readBuf[:rn])
-	if err != nil {
-		return 0, err
-	}
-
-	// Copy decoded data to the provided buffer
-	n = copy(p, decoded)
-	if n < len(decoded) {
-		// Buffer remaining data for next read
-		d.buffer = decoded[n:]
+	for {
+		// Return buffered decoded data if available
+		if d.pos < len(d.buffer) {
+			n = copy(p, d.buffer[d.pos:])
+			d.pos += n
+			return n, nil
+		}
+		d.buffer = d.buffer[:0]
 		d.pos = 0
-	}
 
-	return n, nil
+		// Report a reader error deferred from a previous call
+		if d.readErr != nil {
+			err, d.readErr = d.readErr, nil
+			return 0, err
+		}
+
+		if d.eof {
+			if err = d.finish(); err != nil {
+				return 0, err
+			}
+			continue
+		}
+
+		rn, rerr := d.reader.Read(d.readBuf[:])
+		if rn > 0 {
+			d.pending = append(d.pending, d.readBuf[:rn]...)
+			// Decode only complete groups, keep the remainder for later
+			complete := len(d.pending) / 3 * 3
+			if complete > 0 {
+				if err = d.decode(d.pending[:complete]); err != nil {
+					d.Error = err
+					return 0, err
+				}
+				d.pending = append(d.pending[:0], d.pending[complete:]...)
+			}
+		}
+
+		if rerr == io.EOF {
+			d.eof = true
+		} else if rerr != nil {
+			if len(d.buffer) == 0 {
+				return 0, rerr
+			}
+			d.readErr = rerr
+		}
+	}
 }
 
-// decode decodes base45 data using the internal decode map
-func (d *StreamDecoder) decode(src []byte) ([]byte, error) {
-	size := len(src)
-	if size == 0 {
-		return nil, nil
+// finish handles the incomplete group left at EOF. A 2-character group is
+// decoded to a single byte, a 1-character remainder is an invalid length.
+func (d *StreamDecoder) finish() error {
+	switch len(d.pending) {
+	case 0:
+		return io.EOF
+	case 2:
+		if err := d.decode(d.pending); err != nil {
+			d.Error = err
+			return err
+		}
+		d.pending = d.pending[:0]
+		return nil
+	default:
+		size := d.offset + len(d.pending)
+		d.Error = InvalidLengthError{Length: size, Mod: size % 3}
+		return d.Error
 	}
+}
 
-	mod := size % 3
-	if mod != 0 && mod != 2 {
-		return nil, InvalidLengthError{Length: size, Mod: mod}
-	}
-
-	estimatedSize := (size / 3) * 2
-	if mod == 2 {
-		estimatedSize++
-	}
-
-	decoded := make([]byte, estimatedSize)
-	outPos := 0
-
-	for i := 0; i < size; i += 3 {
-		if i+2 < size {
+// decode decodes complete base45 groups (3 characters, or a final group of
+// 2 characters) and appends the result to the decoded buffer. Error positions
+// are reported relative to the start of the encoded stream.
+func (d *StreamDecoder) decode(src []byte) error {
+	for i := 0; i < len(src); i += 3 {
+		pos := d.offset + i
+		if i+2 < len(src) {
 			// Three characters: decode to 2 bytes
 			c := d.decodeMap[src[i]]
 			v := d.decodeMap[src[i+1]]
 			e := d.decodeMap[src[i+2]]
 			if c == 0xFF {
-				return nil, InvalidCharacterError{Char: rune(src[i]), Position: i}
+				return InvalidCharacterError{Char: rune(src[i]), Position: pos}
 			}
 			if v == 0xFF {
-				return nil, InvalidCharacterError{Char: rune(src[i+1]), Position: i + 1}
+				return InvalidCharacterError{Char: rune(src[i+1]), Position: pos + 1}
 			}
 			if e == 0xFF {
-				return nil, InvalidCharacterError{Char: rune(src[i+2]), Position: i + 2}
+				return InvalidCharacterError{Char: rune(src[i+2]), Position: pos + 2}
 			}
 			n := int(c) + int(v)*baseRadix + int(e)*baseSquare
 			if n > maxUint16 {
-				return nil, CorruptInputError(int64(i / 3))
+				return CorruptInputError(int64(pos / 3))
 			}
-			decoded[outPos] = byte(n >> 8)
-			decoded[outPos+1] = byte(n & 0xFF)
-			outPos += 2
-		} else if i+1 < size {
+			d.buffer = append(d.buffer, byte(n>>8), byte(n&0xFF))
+		} else if i+1 < len(src) {
 			// Two characters: decode to 1 byte
 			c := d.decodeMap[src[i]]
 			v := d.decodeMap[src[i+1]]
 			if c == 0xFF {
-				return nil, InvalidCharacterError{Char: rune(src[i]), Position: i}
+				return InvalidCharacterError{Char: rune(src[i]), Position: pos}
 			}
 			if v == 0xFF {
-				return nil, InvalidCharacterError{Char: rune(src[i+1]), Position: i + 1}
+				return InvalidCharacterError{Char: rune(src[i+1]), Position: pos + 1}
 			}
 			n := int(c) + int(v)*baseRadix
 			if n > 255 {
-				return nil, CorruptInputError(int64(i / 3))
+				return CorruptInputError(int64(pos / 3))
 			}
-			decoded[outPos] = byte(n)
-			outPos++
+			d.buffer = append(d.buffer, byte(n))
 		}
 	}
-	return decoded, nil
+	d.offset += len(src)
+	return nil
 }
