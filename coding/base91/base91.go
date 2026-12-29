@@ -301,14 +301,21 @@ func (e *StreamEncoder) Close() error {
 
 // StreamDecoder represents a streaming base91 decoder that implements io.Reader.
 // It provides efficient decoding for large data streams by processing data
-// in chunks and maintaining an internal buffer for partial reads.
+// in chunks and carrying the decoding state over from one chunk to the next.
 type StreamDecoder struct {
 	reader    io.Reader  // Underlying reader for encoded input
 	buffer    []byte     // Buffer for decoded data not yet read
 	pos       int        // Current position in the decoded buffer
+	queue     uint       // Bit accumulator for decoding state
+	numBits   uint       // Number of bits in queue
+	first     int        // Value of the first character of an incomplete pair
+	hasFirst  bool       // Whether the first character of a pair is pending
+	offset    int        // Number of encoded characters already decoded
 	readBuf   [1024]byte // Reusable buffer for reading encoded data
 	decodeMap [256]byte  // Lookup table for fast decoding of characters to values
 	alphabet  string     // The alphabet used for decoding
+	readErr   error      // Non-EOF reader error deferred until decoded data is returned
+	eof       bool       // Whether the underlying reader has reached EOF
 	Error     error      // Error field for storing decoding errors
 }
 
@@ -327,97 +334,94 @@ func NewStreamDecoder(r io.Reader) io.Reader {
 }
 
 // Read implements the io.Reader interface for streaming base91 decoding.
-// Reads and decodes base91 data from the underlying reader in chunks.
-// Maintains an internal buffer to handle partial reads efficiently.
+// Complete bytes are returned as soon as they have been decoded, so the decoder
+// does not wait for EOF. An incomplete character pair and the remaining bits are
+// kept until more data arrives; at EOF a final single character is decoded.
+// If the underlying reader returns data together with an error, the data is
+// decoded first and the error is returned by a later call; a non-EOF reader
+// error does not discard any input, so the caller may retry.
 func (d *StreamDecoder) Read(p []byte) (n int, err error) {
 	if d.Error != nil {
 		return 0, d.Error
 	}
 
-	// Return buffered data if available
-	if d.pos < len(d.buffer) {
-		n = copy(p, d.buffer[d.pos:])
-		d.pos += n
-		return n, nil
-	}
-
-	// Read encoded data in chunks using reusable buffer
-	rn, err := d.reader.Read(d.readBuf[:])
-	if err != nil && err != io.EOF {
-		return 0, err
-	}
-
-	if rn == 0 {
-		return 0, io.EOF
-	}
-
-	// Decode the data directly using internal decode map
-	decoded, err := d.decode(d.readBuf[:rn])
-	if err != nil {
-		return 0, err
-	}
-
-	// Copy decoded data to the provided buffer
-	copied := copy(p, decoded)
-	if copied < len(decoded) {
-		// Buffer remaining data for next read
-		d.buffer = decoded[copied:]
+	for {
+		// Return buffered decoded data if available
+		if d.pos < len(d.buffer) {
+			n = copy(p, d.buffer[d.pos:])
+			d.pos += n
+			return n, nil
+		}
+		d.buffer = d.buffer[:0]
 		d.pos = 0
-	}
 
-	return copied, nil
+		// Report a reader error deferred from a previous call
+		if d.readErr != nil {
+			err, d.readErr = d.readErr, nil
+			return 0, err
+		}
+
+		if d.eof {
+			if !d.hasFirst {
+				return 0, io.EOF
+			}
+			// Decode the final single character
+			d.buffer = append(d.buffer, byte(d.queue|uint(d.first)<<d.numBits))
+			d.hasFirst = false
+			continue
+		}
+
+		rn, rerr := d.reader.Read(d.readBuf[:])
+		if err = d.decode(d.readBuf[:rn]); err != nil {
+			d.Error = err
+			return 0, err
+		}
+
+		if rerr == io.EOF {
+			d.eof = true
+		} else if rerr != nil {
+			if len(d.buffer) == 0 {
+				return 0, rerr
+			}
+			d.readErr = rerr
+		}
+	}
 }
 
-// decode decodes base91 data using the internal decode map
-func (d *StreamDecoder) decode(src []byte) ([]byte, error) {
-	if len(src) == 0 {
-		return nil, nil
-	}
-
-	// Calculate the maximum output size for pre-allocation
-	maxLen := int(math.Ceil(float64(len(src)) * 14.0 / 16.0))
-	dst := make([]byte, maxLen)
-
-	var queue, numBits uint
-	var v = -1
-	n := 0
-
+// decode decodes the next chunk of base91 data, appends the result to the decoded
+// buffer and keeps the state for the following chunk. Error positions are reported
+// relative to the start of the encoded stream.
+func (d *StreamDecoder) decode(src []byte) error {
 	for i := range src {
-		if d.decodeMap[src[i]] == 0xFF {
+		c := int(d.decodeMap[src[i]])
+		if c == 0xFF {
 			// The character is not in the encoding alphabet.
-			return nil, CorruptInputError(int64(i))
+			return CorruptInputError(int64(d.offset + i))
 		}
 
-		if v == -1 {
+		if !d.hasFirst {
 			// Start the next value.
-			v = int(d.decodeMap[src[i]])
+			d.first = c
+			d.hasFirst = true
+			continue
+		}
+
+		v := d.first + c*91
+		d.hasFirst = false
+		d.queue |= uint(v) << d.numBits
+
+		if (v & 8191) > 88 {
+			d.numBits += 13
 		} else {
-			v += int(d.decodeMap[src[i]]) * 91
-			queue |= uint(v) << numBits
+			d.numBits += 14
+		}
 
-			if (v & 8191) > 88 {
-				numBits += 13
-			} else {
-				numBits += 14
-			}
-
-			for ok := true; ok; ok = numBits > 7 {
-				dst[n] = byte(queue)
-				n++
-
-				queue >>= 8
-				numBits -= 8
-			}
-
-			// Mark this value complete.
-			v = -1
+		for d.numBits > 7 {
+			d.buffer = append(d.buffer, byte(d.queue))
+			d.queue >>= 8
+			d.numBits -= 8
 		}
 	}
-
-	if v != -1 {
-		dst[n] = byte(queue | uint(v)<<numBits)
-		n++
-	}
-
-	return dst[:n], nil
+	d.offset += len(src)
+	return nil
 }

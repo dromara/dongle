@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/iotest"
 
 	"github.com/dromara/dongle/internal/mock"
 	"github.com/stretchr/testify/assert"
@@ -364,6 +365,143 @@ func TestStreamEncoder_Close(t *testing.T) {
 	})
 }
 
+// chunkReader returns its steps one by one, each with its data and error.
+type chunkReader struct {
+	steps []chunkStep
+}
+
+type chunkStep struct {
+	data string
+	err  error
+}
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(r.steps) == 0 {
+		return 0, io.EOF
+	}
+	step := r.steps[0]
+	r.steps = r.steps[1:]
+	return copy(p, step.data), step.err
+}
+
+// TestStreamDecoder_Incremental tests decoding across chunk boundaries.
+func TestStreamDecoder_Incremental(t *testing.T) {
+	large := make([]byte, 5001)
+	for i := range large {
+		large[i] = byte(i * i >> 3)
+	}
+
+	t.Run("larger than the read buffer", func(t *testing.T) {
+		for size := 800; size <= len(large); size += 97 {
+			encoded := NewStdEncoder().Encode(large[:size])
+			decoded, err := io.ReadAll(NewStreamDecoder(bytes.NewReader(encoded)))
+			assert.Nil(t, err)
+			assert.Equal(t, large[:size], decoded)
+		}
+	})
+
+	t.Run("every chunk boundary", func(t *testing.T) {
+		for size := 1; size <= 24; size++ {
+			encoded := string(NewStdEncoder().Encode(large[100 : 100+size]))
+			for i := 0; i <= len(encoded); i++ {
+				for j := i; j <= len(encoded); j++ {
+					r := &chunkReader{steps: []chunkStep{
+						{data: encoded[:i]}, {data: encoded[i:j]}, {data: encoded[j:]},
+					}}
+					decoded, err := io.ReadAll(NewStreamDecoder(r))
+					assert.Nil(t, err)
+					assert.Equal(t, large[100:100+size], decoded)
+				}
+			}
+		}
+	})
+
+	t.Run("iotest readers", func(t *testing.T) {
+		encoded := NewStdEncoder().Encode(large)
+		readers := map[string]func(io.Reader) io.Reader{
+			"one byte": iotest.OneByteReader,
+			"half":     iotest.HalfReader,
+			"data err": iotest.DataErrReader,
+		}
+		for name, wrap := range readers {
+			t.Run(name, func(t *testing.T) {
+				decoded, err := io.ReadAll(NewStreamDecoder(wrap(bytes.NewReader(encoded))))
+				assert.Nil(t, err)
+				assert.Equal(t, large, decoded)
+			})
+		}
+		assert.Nil(t, iotest.TestReader(NewStreamDecoder(bytes.NewReader(encoded)), large))
+	})
+
+	t.Run("pipe that remains open", func(t *testing.T) {
+		encoded := NewStdEncoder().Encode([]byte("hello"))
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		decoder := NewStreamDecoder(pr)
+
+		go func() {
+			// Write a complete pair plus one character of the next one
+			// and keep the pipe open.
+			_, _ = pw.Write(encoded[:3])
+		}()
+
+		buf := make([]byte, 10)
+		n, err := decoder.Read(buf)
+		assert.Nil(t, err)
+		assert.Equal(t, []byte("h"), buf[:n])
+
+		go func() {
+			_, _ = pw.Write(encoded[3:])
+			_ = pw.Close()
+		}()
+
+		rest, err := io.ReadAll(decoder)
+		assert.Nil(t, err)
+		assert.Equal(t, []byte("ello"), rest)
+	})
+
+	t.Run("invalid character position in a later chunk", func(t *testing.T) {
+		encoded := string(NewStdEncoder().Encode([]byte("hello")))
+		r := &chunkReader{steps: []chunkStep{{data: encoded[:3]}, {data: encoded[3:4] + "-"}}}
+		decoder := NewStreamDecoder(r)
+		decoded, err := io.ReadAll(decoder)
+		assert.Equal(t, []byte("h"), decoded)
+		assert.Equal(t, CorruptInputError(4), err)
+		// The error is sticky
+		_, err = decoder.Read(make([]byte, 1))
+		assert.Equal(t, CorruptInputError(4), err)
+	})
+
+	t.Run("error partway through reading", func(t *testing.T) {
+		encoded := string(NewStdEncoder().Encode([]byte("hello")))
+		r := &chunkReader{steps: []chunkStep{
+			{data: encoded[:1], err: assert.AnError},
+			{data: encoded[1:3], err: assert.AnError},
+			{data: encoded[3:]},
+		}}
+		decoder := NewStreamDecoder(r)
+		buf := make([]byte, 10)
+
+		// Only an incomplete pair has been read
+		n, err := decoder.Read(buf)
+		assert.Equal(t, 0, n)
+		assert.Equal(t, assert.AnError, err)
+
+		// Data read together with the error is returned first
+		n, err = decoder.Read(buf)
+		assert.Nil(t, err)
+		assert.Equal(t, []byte("h"), buf[:n])
+		n, err = decoder.Read(buf)
+		assert.Equal(t, 0, n)
+		assert.Equal(t, assert.AnError, err)
+
+		// Retrying continues without losing any input
+		rest, err := io.ReadAll(decoder)
+		assert.Nil(t, err)
+		assert.Equal(t, []byte("ello"), rest)
+	})
+}
+
 // TestStreamDecoder_Read tests reading from the stream decoder.
 func TestStreamDecoder_Read(t *testing.T) {
 	t.Run("read from buffer", func(t *testing.T) {
@@ -388,8 +526,9 @@ func TestStreamDecoder_Read(t *testing.T) {
 		defer file.Close()
 		decoder := NewStreamDecoder(file).(*StreamDecoder)
 
-		buf := make([]byte, 10)
-		n, err := decoder.Read(buf)
+		// The last byte is only known at EOF, so it may need a second Read
+		buf := make([]byte, 5)
+		n, err := io.ReadFull(decoder, buf)
 
 		assert.Equal(t, 5, n)
 		assert.Nil(t, err)
@@ -410,7 +549,7 @@ func TestStreamDecoder_Read(t *testing.T) {
 		assert.Equal(t, []byte("hel"), buf)
 
 		// Read remaining data
-		n2, err2 := decoder.Read(buf)
+		n2, err2 := io.ReadFull(decoder, buf[:2])
 		assert.Equal(t, 2, n2)
 		assert.Nil(t, err2)
 		assert.Equal(t, []byte("lo"), buf[:n2])
@@ -625,10 +764,9 @@ func TestStreamError(t *testing.T) {
 		defer file.Close()
 		decoder := NewStreamDecoder(file).(*StreamDecoder)
 
-		// Call decode with empty input to cover line 373-375
-		result, err := decoder.decode([]byte{})
-		assert.Nil(t, result)
+		err := decoder.decode([]byte{})
 		assert.Nil(t, err)
+		assert.Empty(t, decoder.buffer)
 	})
 
 	t.Run("stream decoder decode with v <= 88 path", func(t *testing.T) {
