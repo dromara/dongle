@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/dromara/dongle/internal/mock"
 	"github.com/stretchr/testify/assert"
@@ -579,6 +580,77 @@ func TestStreamDecoder_Read(t *testing.T) {
 		assert.NoError(t, err2)
 		assert.Equal(t, 6, n2) // " world"
 		assert.Equal(t, []byte(" world"), buf2[:n2])
+	})
+}
+
+func TestStreamDecoder_Chunks(t *testing.T) {
+	t.Run("input larger than the read buffer", func(t *testing.T) {
+		data := []byte(strings.Repeat("你好, \"world\"\x01\xff😀\n", 500))
+		encoded := NewStdEncoder().Encode(data)
+		for shift := 0; shift < 10; shift++ {
+			prefix := strings.Repeat("a", shift)
+			decoded, err := io.ReadAll(NewStreamDecoder(strings.NewReader(prefix + string(encoded))))
+			assert.NoError(t, err)
+			assert.Equal(t, prefix+string(data), string(decoded))
+		}
+	})
+
+	t.Run("every chunk boundary", func(t *testing.T) {
+		encoded := []byte(`a\\\"\n\u4f60\U0001f600\x01\101é好😀`)
+		expected, err := NewStdDecoder().Decode(encoded)
+		assert.NoError(t, err)
+		for i := 0; i <= len(encoded); i++ {
+			reader := io.MultiReader(bytes.NewReader(encoded[:i]), bytes.NewReader(encoded[i:]))
+			decoded, err := io.ReadAll(NewStreamDecoder(reader))
+			assert.NoError(t, err)
+			assert.Equal(t, expected, decoded)
+		}
+		for _, wrap := range []func(io.Reader) io.Reader{iotest.OneByteReader, iotest.HalfReader, iotest.DataErrReader} {
+			decoded, err := io.ReadAll(NewStreamDecoder(wrap(bytes.NewReader(encoded))))
+			assert.NoError(t, err)
+			assert.Equal(t, expected, decoded)
+		}
+	})
+
+	t.Run("invalid UTF-8", func(t *testing.T) {
+		encoded := []byte("a\xffb\xe4\xbdc\\n\xe4")
+		expected, err := NewStdDecoder().Decode(encoded)
+		assert.NoError(t, err)
+		decoded, err := io.ReadAll(NewStreamDecoder(iotest.OneByteReader(bytes.NewReader(encoded))))
+		assert.NoError(t, err)
+		assert.Equal(t, expected, decoded)
+	})
+
+	t.Run("pipe that stays open", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		go pw.Write([]byte(`\u4f60\u59`))
+		buf := make([]byte, 10)
+		n, err := NewStreamDecoder(pr).Read(buf)
+		assert.NoError(t, err)
+		assert.Equal(t, "你", string(buf[:n]))
+	})
+
+	t.Run("escape sequence cut off at the end", func(t *testing.T) {
+		for _, encoded := range []string{`ab\`, `ab\u4f6`, `ab\x1`, `ab\U0001f60`} {
+			_, err := io.ReadAll(NewStreamDecoder(iotest.OneByteReader(strings.NewReader(encoded))))
+			assert.IsType(t, DecodeFailedError{}, err)
+		}
+	})
+
+	t.Run("reader error inside an escape sequence", func(t *testing.T) {
+		reader := io.MultiReader(
+			strings.NewReader(`a\u4f`),
+			iotest.TimeoutReader(iotest.OneByteReader(strings.NewReader(`60b`))),
+		)
+		decoder := NewStreamDecoder(reader)
+		decoded, err := io.ReadAll(decoder)
+		assert.Equal(t, iotest.ErrTimeout, err)
+		assert.Equal(t, "a", string(decoded))
+		// A retry continues where the reader stopped
+		decoded, err = io.ReadAll(decoder)
+		assert.NoError(t, err)
+		assert.Equal(t, "你b", string(decoded))
 	})
 }
 

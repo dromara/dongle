@@ -6,6 +6,7 @@ package unicode
 import (
 	"io"
 	"strconv"
+	"unicode/utf8"
 )
 
 // StdEncoder represents a unicode encoder for standard encoding operations.
@@ -145,7 +146,10 @@ type StreamDecoder struct {
 	reader  io.Reader  // Underlying reader for encoded input
 	buffer  []byte     // Buffer for decoded data not yet read
 	pos     int        // Current position in the decoded buffer
+	pending []byte     // Encoded bytes of an incomplete escape sequence or character
 	readBuf [1024]byte // Fixed-size reusable buffer for reading encoded data
+	readErr error      // Non-EOF reader error deferred until decoded data is returned
+	eof     bool       // Whether the underlying reader has reached EOF
 	Error   error      // Error field for storing decoding errors
 }
 
@@ -160,45 +164,84 @@ func NewStreamDecoder(r io.Reader) io.Reader {
 }
 
 // Read implements the io.Reader interface for streaming unicode decoding.
-// Reads and decodes unicode data from the underlying reader in chunks.
-// Maintains an internal buffer to handle partial reads efficiently.
+// Decodes escape sequences and characters as soon as they are complete and keeps
+// an incomplete one across calls, so the result does not depend on how the input is split.
 func (d *StreamDecoder) Read(p []byte) (n int, err error) {
 	if d.Error != nil {
 		return 0, d.Error
 	}
 
-	// Return buffered data if available
-	if d.pos < len(d.buffer) {
-		n = copy(p, d.buffer[d.pos:])
-		d.pos += n
-		return n, nil
-	}
+	for {
+		// Return buffered decoded data if available
+		if d.pos < len(d.buffer) {
+			n = copy(p, d.buffer[d.pos:])
+			d.pos += n
+			return n, nil
+		}
 
-	// Read encoded data in chunks using fixed-size buffer
-	rn, err := d.reader.Read(d.readBuf[:])
-	if err != nil && err != io.EOF {
-		return 0, err
-	}
+		// Report a reader error deferred from a previous call
+		if d.readErr != nil {
+			err, d.readErr = d.readErr, nil
+			return 0, err
+		}
 
-	if rn == 0 {
-		return 0, io.EOF
-	}
+		if d.eof {
+			return 0, io.EOF
+		}
 
-	// Decode the data using the standard unicode decoder
-	decoded, err := d.decodeChunk(d.readBuf[:rn])
-	if err != nil {
-		return 0, err
-	}
+		rn, rerr := d.reader.Read(d.readBuf[:])
+		d.pending = append(d.pending, d.readBuf[:rn]...)
+		complete := completeLen(d.pending)
+		if rerr == io.EOF {
+			// Decode everything, an escape sequence cut off here is an error
+			d.eof = true
+			complete = len(d.pending)
+		} else {
+			d.readErr = rerr
+		}
 
-	// Copy decoded data to the provided buffer
-	copied := copy(p, decoded)
-	if copied < len(decoded) {
-		// Buffer remaining data for next read
-		d.buffer = decoded[copied:]
-		d.pos = 0
+		if complete > 0 {
+			if d.buffer, err = d.decodeChunk(d.pending[:complete]); err != nil {
+				return 0, err
+			}
+			d.pos = 0
+			d.pending = append(d.pending[:0], d.pending[complete:]...)
+		}
 	}
+}
 
-	return copied, nil
+// completeLen returns the length of the longest prefix of data that does not end
+// inside an escape sequence or a UTF-8 character.
+func completeLen(data []byte) int {
+	i := 0
+	for i < len(data) {
+		size := 1
+		if data[i] == '\\' {
+			if i+1 == len(data) {
+				return i
+			}
+			switch c := data[i+1]; {
+			case c == 'x' || '0' <= c && c <= '7': // \xhh and \ooo
+				size = 4
+			case c == 'u': // \uhhhh
+				size = 6
+			case c == 'U': // \Uhhhhhhhh
+				size = 10
+			default:
+				size = 2
+			}
+		} else if data[i] >= utf8.RuneSelf {
+			if !utf8.FullRune(data[i:]) {
+				return i
+			}
+			_, size = utf8.DecodeRune(data[i:])
+		}
+		if i+size > len(data) {
+			return i
+		}
+		i += size
+	}
+	return i
 }
 
 // decodeChunk decodes a chunk of unicode-encoded data.
